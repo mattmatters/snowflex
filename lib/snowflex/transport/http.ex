@@ -430,7 +430,12 @@ defmodule Snowflex.Transport.Http do
     case data do
       # Chunked response
       %{"rowtype" => rowtype, "chunks" => chunks} when is_list(chunks) ->
-        metadata = %{"rowType" => rowtype, "chunks" => chunks, "chunkHeaders" => data["chunkHeaders"]}
+        metadata = %{
+          "rowType" => rowtype,
+          "chunks" => chunks,
+          "chunkHeaders" => data["chunkHeaders"]
+        }
+
         {:ok, length(chunks), %{state | result_metadata: metadata}}
 
       # No chunks, single result set, buffer till requested
