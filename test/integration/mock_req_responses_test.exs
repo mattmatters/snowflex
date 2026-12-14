@@ -3,6 +3,7 @@ defmodule Snowflex.MockReqResponsesTest do
 
   import Req.Test, only: [set_req_test_to_shared: 1]
   import ExUnit.CaptureLog
+  import Ecto.Query, only: [from: 2]
 
   alias Plug.Conn
   alias Req.Test, as: ReqTest
@@ -15,6 +16,22 @@ defmodule Snowflex.MockReqResponsesTest do
     use Ecto.Repo,
       otp_app: :snowflex,
       adapter: Snowflex
+  end
+
+  # Snowflake answers DML with one summary row (as dev Snowflake returns it), so the
+  # count must come from that row, not from `total`.
+  defp dml_response(statement_type_id, counts) do
+    %{
+      "success" => true,
+      "data" => %{
+        "queryId" => "01c57ef7-0106-728c-000a-ce2e019c4fbc",
+        "statementTypeId" => statement_type_id,
+        "rowtype" =>
+          Enum.map(counts, fn {name, _} -> %{"name" => name, "type" => "fixed", "scale" => 0} end),
+        "rowset" => [Enum.map(counts, fn {_, count} -> Integer.to_string(count) end)],
+        "total" => 1
+      }
+    }
   end
 
   describe "compressed chunks" do
@@ -165,6 +182,89 @@ defmodule Snowflex.MockReqResponsesTest do
         end)
 
       assert rows == [["hello"], ["world"]]
+    end
+  end
+
+  describe "DML row counts" do
+    setup do
+      private_key_path = Path.expand("../fixtures/fake_private_key.pem", __DIR__)
+
+      ReqTest.stub(MockHttp, fn conn ->
+        statement =
+          conn
+          |> ReqTest.raw_body()
+          |> IO.iodata_to_binary()
+          |> Jason.decode!()
+          |> Map.get("sqlText")
+
+        body =
+          case statement do
+            "SELECT 1" ->
+              %{"success" => true, "data" => %{}}
+
+            "UPDATE" <> _ ->
+              dml_response(0x3200, [
+                {"number of rows updated", 3},
+                {"number of multi-joined rows updated", 1}
+              ])
+
+            "DELETE" <> _ ->
+              dml_response(0x3300, [{"number of rows deleted", 4}])
+
+            "INSERT" <> _ ->
+              dml_response(0x3100, [{"number of rows inserted", 2}])
+
+            "SELECT" <> _ ->
+              %{
+                "success" => true,
+                "data" => %{
+                  "queryId" => "01c57ef7-0106-728c-000a-ce2e019c4fbd",
+                  "statementTypeId" => 0x1000,
+                  "rowtype" => [
+                    %{"name" => "number of rows updated", "type" => "fixed", "scale" => 0}
+                  ],
+                  "rowset" => [["7"], ["8"]],
+                  "total" => 2
+                }
+              }
+          end
+
+        ReqTest.json(conn, body)
+      end)
+
+      Req.default_options(plug: {Req.Test, MockHttp})
+
+      start_link_supervised!(
+        {TestSnowflakeRepo,
+         [
+           account_name: "test_acc",
+           username: "test_usr",
+           private_key_path: private_key_path,
+           public_key_fingerprint:
+             "4dfd2c71b73c0c5a600c5e96004ca52204dfd74632e8e53738770538f7b8af5c",
+           role: "fake_role",
+           warehouse: "fake_warehouse"
+         ]}
+      )
+
+      :ok
+    end
+
+    test "update_all counts distinct rows, not extra join matches" do
+      assert {3, _summary_row} =
+               TestSnowflakeRepo.update_all(from(p in "posts", update: [set: [v: 1]]), [])
+    end
+
+    test "delete_all reports the rows deleted" do
+      assert {4, _summary_row} = TestSnowflakeRepo.delete_all("posts")
+    end
+
+    test "insert_all reports the rows inserted" do
+      assert {2, _summary_row} = TestSnowflakeRepo.insert_all("posts", [%{id: 1}, %{id: 2}])
+    end
+
+    test "a SELECT is counted by its rows, whatever its columns are named" do
+      assert %{num_rows: 2, rows: [[7], [8]]} = TestSnowflakeRepo.query!("SELECT n FROM t")
     end
   end
 

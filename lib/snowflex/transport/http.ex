@@ -799,7 +799,7 @@ defmodule Snowflex.Transport.Http do
     result_v1(body, %{
       columns: columns,
       rows: rows,
-      num_rows: body["total"] || length(rows),
+      num_rows: dml_row_count(body, columns, rows) || body["total"] || length(rows),
       metadata: %{"rowType" => rowtype}
     })
   end
@@ -819,6 +819,26 @@ defmodule Snowflex.Transport.Http do
   defp format_response_body(body) do
     result_v1(body, %{messages: [body["message"] || "Query executed successfully"]})
   end
+
+  # DML (insert, update, delete, merge, multi-table insert) answers with a single summary
+  # row such as `number of rows deleted: 3`, so `total` is 1. Like the Python driver, take
+  # the count from that row. `number of multi-joined rows updated` is left out: it counts
+  # extra join matches for rows already counted, and Ecto expects distinct rows.
+  @dml_statement_type_ids [0x3000, 0x3100, 0x3200, 0x3300, 0x3400, 0x3500]
+
+  defp dml_row_count(%{"statementTypeId" => type_id}, columns, [row])
+       when type_id in @dml_statement_type_ids do
+    counts = for {column, count} <- Enum.zip(columns, row), dml_count_column?(column), do: count
+
+    if counts != [], do: Enum.sum(counts)
+  end
+
+  defp dml_row_count(_body, _columns, _rows), do: nil
+
+  defp dml_count_column?("number of rows updated"), do: true
+  defp dml_count_column?("number of rows deleted"), do: true
+  defp dml_count_column?("number of rows inserted" <> _target), do: true
+  defp dml_count_column?(_column), do: false
 
   defp result_v1(body, attrs) do
     %{
