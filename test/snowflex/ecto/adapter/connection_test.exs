@@ -8,10 +8,13 @@ defmodule Snowflex.Ecto.Adapter.ConnectionTest do
   # alias Ecto.Migration.Reference
 
   defp plan(query, operation \\ :all) do
-    {query, _cast_params, _} =
-      Ecto.Adapter.Queryable.plan_query(operation, Snowflex, query)
-
+    {query, _params} = plan_with_params(query, operation)
     query
+  end
+
+  defp plan_with_params(query, operation) do
+    {query, params, _} = Ecto.Adapter.Queryable.plan_query(operation, Snowflex, query)
+    {query, params}
   end
 
   defp all(query), do: query |> SQL.all() |> IO.iodata_to_binary()
@@ -215,8 +218,8 @@ defmodule Snowflex.Ecto.Adapter.ConnectionTest do
     assert update_all(query) ==
              ~s{WITH target_rows AS } <>
                ~s{(SELECT ss0.id AS id FROM schema AS ss0 ORDER BY ss0.id LIMIT 10) } <>
-               ~s{UPDATE schema AS s0, target_rows AS t1 } <>
-               ~s{SET s0.x = 123 } <>
+               ~s{UPDATE schema AS s0 SET s0.x = 123 } <>
+               ~s{FROM target_rows AS t1 } <>
                ~s{WHERE (t1.id = s0.id)}
   end
 
@@ -240,7 +243,7 @@ defmodule Snowflex.Ecto.Adapter.ConnectionTest do
                ~s{(SELECT ss0.id AS id FROM schema AS ss0 ORDER BY ss0.id LIMIT 10) } <>
                ~s{DELETE  } <>
                ~s{FROM schema AS s0 } <>
-               ~s{INNER JOIN target_rows AS t1 ON t1.id = s0.id}
+               ~s{USING target_rows AS t1 WHERE (t1.id = s0.id)}
   end
 
   test "parent binding subquery and CTE" do
@@ -795,7 +798,7 @@ defmodule Snowflex.Ecto.Adapter.ConnectionTest do
       |> plan(:update_all)
 
     assert update_all(query) ==
-             ~s{UPDATE schema AS s0, schema2 AS s1 SET s0.x = 0 WHERE (s0.x = s1.z)}
+             ~s{UPDATE schema AS s0 SET s0.x = 0 FROM schema2 AS s1 WHERE (s0.x = s1.z)}
 
     query =
       from(e in TestSchema,
@@ -807,8 +810,8 @@ defmodule Snowflex.Ecto.Adapter.ConnectionTest do
       |> plan(:update_all)
 
     assert update_all(query) ==
-             ~s{UPDATE schema AS s0, schema2 AS s1 } <>
-               ~s{SET s0.x = 0 WHERE (s0.x = s1.z) AND (s0.x = 123)}
+             ~s{UPDATE schema AS s0 SET s0.x = 0 } <>
+               ~s{FROM schema2 AS s1 WHERE (s0.x = s1.z) AND (s0.x = 123)}
 
     assert_raise ArgumentError, ":select is not supported in update_all by Snowflake", fn ->
       query = from(e in TestSchema, where: e.x == 123, select: e.x)
@@ -826,9 +829,9 @@ defmodule Snowflex.Ecto.Adapter.ConnectionTest do
       |> plan(:update_all)
 
     assert update_all(query) ==
-             ~s{UPDATE schema AS s0, } <>
+             ~s{UPDATE schema AS s0 SET s0.x = ? FROM } <>
                ~s{(SELECT ss0.id AS id, ss0.x AS x, ss0.y AS y, ss0.z AS z, ss0.meta AS meta FROM schema AS ss0 WHERE (ss0.x > 10)) AS s1 } <>
-               ~s{SET s0.x = ? WHERE (s0.id = s1.id)}
+               ~s{WHERE (s0.id = s1.id)}
   end
 
   test "update all with prefix" do
@@ -859,14 +862,14 @@ defmodule Snowflex.Ecto.Adapter.ConnectionTest do
     query = TestSchema |> join(:inner, [p], q in TestSchema2, on: p.x == q.z) |> plan()
 
     assert delete_all(query) ==
-             ~s{DELETE  FROM schema AS s0 INNER JOIN schema2 AS s1 ON s0.x = s1.z}
+             ~s{DELETE  FROM schema AS s0 USING schema2 AS s1 WHERE (s0.x = s1.z)}
 
     query =
       from(e in TestSchema, where: e.x == 123, join: q in TestSchema2, on: e.x == q.z) |> plan()
 
     assert delete_all(query) ==
              ~s{DELETE  FROM schema AS s0 } <>
-               ~s{INNER JOIN schema2 AS s1 ON s0.x = s1.z WHERE (s0.x = 123)}
+               ~s{USING schema2 AS s1 WHERE (s0.x = s1.z) AND (s0.x = 123)}
 
     assert_raise ArgumentError, ":select is not supported in delete_all by Snowflake", fn ->
       query = from(e in TestSchema, where: e.x == 123, select: e.x)
@@ -1329,6 +1332,70 @@ defmodule Snowflex.Ecto.Adapter.ConnectionTest do
     assert_raise Ecto.QueryError, ~r"Array type is not supported by Snowflake", fn ->
       query = TestSchema |> select([], fragment("?", [1, 2, 3])) |> plan()
       all(query)
+    end
+  end
+
+  describe "joins in update_all and delete_all" do
+    # Snowflake has no JOIN clause in UPDATE or DELETE (it rejects both the JOIN form
+    # and MySQL's `UPDATE a, b`), so joined tables go in UPDATE ... FROM and
+    # DELETE ... USING and their ON conditions move to WHERE. Placeholders are
+    # positional, so the bound params must follow the order they appear in the SQL.
+    test "update_all puts joined tables in FROM and keeps params in SQL order" do
+      {query, params} =
+        from(p in TestSchema,
+          join: q in TestSchema2,
+          on: q.z == p.x and q.z == ^1,
+          join: r in TestSchema3,
+          on: r.id == q.z,
+          where: p.y == ^2,
+          update: [set: [x: ^3]]
+        )
+        |> plan_with_params(:update_all)
+
+      assert update_all(query) ==
+               ~s{UPDATE schema AS s0 SET s0.x = ? } <>
+                 ~s{FROM schema2 AS s1, schema3 AS s2 } <>
+                 ~s{WHERE ((s1.z = s0.x) AND (s1.z = ?)) AND (s2.id = s1.z) AND (s0.y = ?)}
+
+      assert params == [3, 1, 2]
+    end
+
+    test "delete_all puts joined tables in USING and keeps params in SQL order" do
+      {query, params} =
+        from(p in TestSchema,
+          join: q in TestSchema2,
+          on: q.z == p.x and q.z == ^1,
+          join: r in TestSchema3,
+          on: r.id == q.z and r.id == ^2,
+          where: p.y == ^3
+        )
+        |> plan_with_params(:delete_all)
+
+      assert delete_all(query) ==
+               ~s{DELETE  FROM schema AS s0 } <>
+                 ~s{USING schema2 AS s1, schema3 AS s2 } <>
+                 ~s{WHERE ((s1.z = s0.x) AND (s1.z = ?)) AND ((s2.id = s1.z) AND (s2.id = ?)) } <>
+                 ~s{AND (s0.y = ?)}
+
+      assert params == [1, 2, 3]
+    end
+
+    test "delete_all with a join on true adds no join condition" do
+      query =
+        from(p in TestSchema, join: q in TestSchema2, on: true, where: q.z == p.x)
+        |> plan(:delete_all)
+
+      assert delete_all(query) ==
+               ~s{DELETE  FROM schema AS s0 USING schema2 AS s1 WHERE (s1.z = s0.x)}
+    end
+
+    test "delete_all rejects joins other than inner" do
+      query =
+        from(p in TestSchema, left_join: q in TestSchema2, on: q.z == p.x) |> plan(:delete_all)
+
+      assert_raise Ecto.QueryError, ~r/supports only inner joins on delete_all/, fn ->
+        delete_all(query)
+      end
     end
   end
 end

@@ -153,11 +153,11 @@ defmodule Snowflex.Ecto.Adapter.Connection do
         update_fields(:update, query, sources)
       end
 
-    {join, wheres} = using_join(query, :update_all, sources)
-    prefix = prefix || ["UPDATE ", from, " AS ", name, join, " SET "]
+    {join, wheres} = using_join(query, :update_all, "FROM", sources)
+    prefix = prefix || ["UPDATE ", from, " AS ", name, " SET "]
     where = where(%{query | wheres: wheres ++ query.wheres}, sources)
 
-    [cte, prefix, fields | where]
+    [cte, prefix, fields, join | where]
   end
 
   @impl Ecto.Adapters.SQL.Connection
@@ -170,8 +170,8 @@ defmodule Snowflex.Ecto.Adapter.Connection do
     cte = cte(query, sources)
 
     from = from(query, sources)
-    join = join(query, sources)
-    where = where(query, sources)
+    {join, wheres} = using_join(query, :delete_all, "USING", sources)
+    where = where(%{query | wheres: wheres ++ query.wheres}, sources)
 
     [cte, "DELETE ", from, join | where]
   end
@@ -450,9 +450,11 @@ defmodule Snowflex.Ecto.Adapter.Connection do
     error!(query, "Unknown update operation #{inspect(command)} for Snowflake")
   end
 
-  defp using_join(%{joins: []}, _kind, _sources), do: {[], []}
+  # Snowflake has no JOIN clause in UPDATE or DELETE. Joined tables go in
+  # UPDATE ... FROM or DELETE ... USING, and their ON conditions move to WHERE.
+  defp using_join(%{joins: []}, _kind, _prefix, _sources), do: {[], []}
 
-  defp using_join(%{joins: joins} = query, kind, sources) do
+  defp using_join(%{joins: joins} = query, kind, prefix, sources) do
     froms =
       intersperse_map(joins, ", ", fn
         %JoinExpr{source: %Ecto.SubQuery{params: [_ | _]}} ->
@@ -474,7 +476,7 @@ defmodule Snowflex.Ecto.Adapter.Connection do
           value != true,
           do: expr
 
-    {[?,, ?\s | froms], wheres}
+    {[?\s, prefix, ?\s | froms], wheres}
   end
 
   defp join(%{joins: []}, _sources), do: []
