@@ -1420,4 +1420,27 @@ defmodule Snowflex.Ecto.Adapter.ConnectionTest do
       assert all(query) == ~s{SELECT s0.x FROM schema AS s0 WHERE ((s0.x IN (1,2)) IS NULL)}
     end
   end
+
+  describe "fragment sources with columns" do
+    test "names the columns in the alias for from and join" do
+      query =
+        from(f in fragment("SELECT 1 AS id", columns: [:pid]),
+          join: g in fragment("SELECT 1 AS a, 'z' AS b", columns: [:id, :name]),
+          on: g.id == f.pid,
+          where: f.pid > 0,
+          select: {f.pid, g.name}
+        )
+        |> plan()
+
+      assert all(query) ==
+               ~s{SELECT f0.pid, f1.name FROM (SELECT 1 AS id) AS f0 (pid) } <>
+                 ~s{INNER JOIN (SELECT 1 AS a, 'z' AS b) AS f1 (id,name) ON f1.id = f0.pid } <>
+                 ~s{WHERE (f0.pid > 0)}
+    end
+
+    test "leaves the alias alone without columns" do
+      query = from(f in fragment("SELECT 1 AS a"), select: f.a) |> plan()
+      assert all(query) == ~s{SELECT f0.a FROM (SELECT 1 AS a) AS f0}
+    end
+  end
 end

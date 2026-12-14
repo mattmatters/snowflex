@@ -899,8 +899,20 @@ defmodule Snowflex.Ecto.Adapter.Connection do
 
   defp get_source(query, sources, ix, source) do
     {expr, name, _schema} = elem(sources, ix)
+    name = maybe_add_column_names(source, name)
     {expr || expr(source, sources, query), name}
   end
+
+  # `fragment(..., columns: [...])` sources name their columns in the alias, as
+  # `AS f0 (x, y)`, so the rest of the query can refer to `f0.x`.
+  defp maybe_add_column_names({:fragment, meta, _}, name) do
+    case meta[:column_names] do
+      nil -> name
+      fields -> [name, ?\s, ?(, quote_names(fields), ?)]
+    end
+  end
+
+  defp maybe_add_column_names(_, name), do: name
 
   defp get_parent_sources_ix(query, as) do
     case query.aliases[__MODULE__] do
