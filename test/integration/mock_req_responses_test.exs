@@ -168,6 +168,91 @@ defmodule Snowflex.MockReqResponsesTest do
     end
   end
 
+  describe "async query blocked on a lock" do
+    @blocked_query_id "01c57ef7-0106-728c-000a-ce2e019c4fbb"
+
+    setup do
+      private_key_path = Path.expand("../fixtures/fake_private_key.pem", __DIR__)
+      {:ok, polls} = Agent.start_link(fn -> 0 end)
+
+      # The first status poll reports BLOCKED (waiting on another statement's lock),
+      # then SUCCESS once the lock is released. BLOCKED is transient, so the poll
+      # loop must keep going instead of returning an error.
+      ReqTest.stub(MockHttp, fn conn ->
+        case {conn.method, conn.request_path} do
+          {"GET", "/monitoring/queries/" <> _id} ->
+            status =
+              case Agent.get_and_update(polls, &{&1, &1 + 1}) do
+                0 -> "BLOCKED"
+                _ -> "SUCCESS"
+              end
+
+            ReqTest.json(conn, %{
+              "data" => %{"queries" => [%{"status" => status, "errorMessage" => ""}]}
+            })
+
+          {"GET", "/queries/" <> _rest} ->
+            ReqTest.json(conn, %{
+              "success" => true,
+              "data" => %{
+                "queryId" => @blocked_query_id,
+                "rowtype" => [%{"name" => "N", "type" => "FIXED", "scale" => 0}],
+                "rowset" => [["1"]],
+                "total" => 1
+              }
+            })
+
+          {"POST", _path} ->
+            statement =
+              conn
+              |> ReqTest.raw_body()
+              |> IO.iodata_to_binary()
+              |> Jason.decode!()
+              |> Map.get("sqlText")
+
+            case statement do
+              "SELECT 1" ->
+                ReqTest.json(conn, %{"success" => true, "data" => %{}})
+
+              _ ->
+                ReqTest.json(conn, %{
+                  "success" => true,
+                  "data" => %{
+                    "queryId" => @blocked_query_id,
+                    "getResultUrl" => "/queries/#{@blocked_query_id}/result"
+                  }
+                })
+            end
+        end
+      end)
+
+      Req.default_options(plug: {Req.Test, MockHttp})
+
+      start_link_supervised!(
+        {TestSnowflakeRepo,
+         [
+           account_name: "test_acc",
+           username: "test_usr",
+           private_key_path: private_key_path,
+           public_key_fingerprint:
+             "4dfd2c71b73c0c5a600c5e96004ca52204dfd74632e8e53738770538f7b8af5c",
+           role: "fake_role",
+           warehouse: "fake_warehouse",
+           async_poll_interval: 0
+         ]}
+      )
+
+      {:ok, polls: polls}
+    end
+
+    test "keeps polling through BLOCKED until the query succeeds", %{polls: polls} do
+      result = TestSnowflakeRepo.query!("UPDATE LOCKED_TABLE SET N = 1")
+
+      assert result.rows == [[1]]
+      assert Agent.get(polls, & &1) == 2
+    end
+  end
+
   describe "Error Handling for Req raised errors" do
     setup do
       # Configure Logger to accept Snowflex metadata keys

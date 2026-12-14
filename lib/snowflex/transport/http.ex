@@ -464,8 +464,11 @@ defmodule Snowflex.Transport.Http do
     |> Req.Request.put_header("accept", "application/json")
     |> Req.get(url: url, receive_timeout: state.timeout)
     |> case do
+      # BLOCKED means the statement is waiting on a lock held by another statement.
+      # It resumes once the lock is released (or fails via LOCK_TIMEOUT), so keep
+      # polling, as the Python and JDBC drivers do.
       {:ok, %{status: 200, body: %{"data" => %{"queries" => [%{"status" => status}]}}}}
-      when status in ["RUNNING", "QUEUED", "RESUMING_WAREHOUSE"] ->
+      when status in ["RUNNING", "QUEUED", "RESUMING_WAREHOUSE", "BLOCKED"] ->
         Process.sleep(state.async_poll_interval)
         poll_query_status(state, query_id)
 
