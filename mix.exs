@@ -71,8 +71,8 @@ defmodule Snowflex.MixProject do
     [
       {:backoff, "~> 1.1.6"},
       # Ecto/DBConnection
-      {:ecto, "~> 3.12"},
-      {:ecto_sql, "~> 3.12"},
+      {:ecto, "~> 3.15"},
+      {:ecto_sql, "~> 3.15"},
       {:db_connection, "~> 2.4"},
       # HTTP
       {:req, "~> 0.7"},
