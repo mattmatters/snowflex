@@ -641,7 +641,7 @@ defmodule Snowflex.Ecto.Adapter.ConnectionTest do
     query = TestSchema |> select([e], e.x == ^0 or e.x in ^[1, 2, 3] or e.x == ^4) |> plan()
 
     assert all(query) ==
-             ~s{SELECT ((s0.x = ?) OR s0.x IN (?,?,?)) OR (s0.x = ?) FROM schema AS s0}
+             ~s{SELECT ((s0.x = ?) OR (s0.x IN (?,?,?))) OR (s0.x = ?) FROM schema AS s0}
   end
 
   test "in subquery" do
@@ -1396,6 +1396,28 @@ defmodule Snowflex.Ecto.Adapter.ConnectionTest do
       assert_raise Ecto.QueryError, ~r/supports only inner joins on delete_all/, fn ->
         delete_all(query)
       end
+    end
+  end
+
+  describe "operator precedence" do
+    # Snowflake binds NOT looser than IS NULL and IN: `NOT (x) IS NULL` is
+    # `NOT (x IS NULL)`. Operands that are NOT or IN must be parenthesized.
+    test "is_nil of a negation" do
+      query = from(e in TestSchema, where: is_nil(not e.x), select: e.x) |> plan()
+
+      assert all(query) ==
+               ~s{SELECT s0.x FROM schema AS s0 WHERE ((NOT (s0.x)) IS NULL)}
+    end
+
+    test "in with a negated or nested in operand" do
+      query = from(e in TestSchema, where: (not e.x) in [true], select: e.x) |> plan()
+      assert all(query) == ~s{SELECT s0.x FROM schema AS s0 WHERE ((NOT (s0.x)) IN (TRUE))}
+
+      query = from(e in TestSchema, where: (not e.x) in ^[true, false], select: e.x) |> plan()
+      assert all(query) == ~s{SELECT s0.x FROM schema AS s0 WHERE ((NOT (s0.x)) IN (?,?))}
+
+      query = from(e in TestSchema, where: is_nil(e.x in [1, 2]), select: e.x) |> plan()
+      assert all(query) == ~s{SELECT s0.x FROM schema AS s0 WHERE ((s0.x IN (1,2)) IS NULL)}
     end
   end
 end

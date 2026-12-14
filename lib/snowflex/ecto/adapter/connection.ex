@@ -443,7 +443,7 @@ defmodule Snowflex.Ecto.Adapter.Connection do
   end
 
   defp update_op(:inc, quoted_key, value, sources, query) do
-    [quoted_key, " = ", quoted_key, " + " | expr(value, sources, query)]
+    [quoted_key, " = ", quoted_key, " + " | op_to_binary(value, sources, query)]
   end
 
   defp update_op(command, _quoted_key, _value, _sources, query) do
@@ -670,7 +670,7 @@ defmodule Snowflex.Ecto.Adapter.Connection do
 
   defp expr({:in, _, [left, right]}, sources, query) when is_list(right) do
     args = intersperse_map(right, ?,, &expr(&1, sources, query))
-    [expr(left, sources, query), " IN (", args, ?)]
+    [op_to_binary(left, sources, query), " IN (", args, ?)]
   end
 
   defp expr({:in, _, [_, {:^, _, [_, 0]}]}, _sources, _query) do
@@ -679,19 +679,19 @@ defmodule Snowflex.Ecto.Adapter.Connection do
 
   defp expr({:in, _, [left, {:^, _, [_, length]}]}, sources, query) do
     args = Enum.intersperse(List.duplicate(??, length), ?,)
-    [expr(left, sources, query), " IN (", args, ?)]
+    [op_to_binary(left, sources, query), " IN (", args, ?)]
   end
 
   defp expr({:in, _, [left, %Ecto.SubQuery{} = subquery]}, sources, query) do
-    [expr(left, sources, query), " IN ", expr(subquery, sources, query)]
+    [op_to_binary(left, sources, query), " IN ", expr(subquery, sources, query)]
   end
 
   defp expr({:in, _, [left, right]}, sources, query) do
-    [expr(left, sources, query), " = ANY(", expr(right, sources, query), ?)]
+    [op_to_binary(left, sources, query), " = ANY(", expr(right, sources, query), ?)]
   end
 
   defp expr({:is_nil, _, [arg]}, sources, query) do
-    [expr(arg, sources, query) | " IS NULL"]
+    [op_to_binary(arg, sources, query) | " IS NULL"]
   end
 
   defp expr({:not, _, [expr]}, sources, query) do
@@ -844,6 +844,14 @@ defmodule Snowflex.Ecto.Adapter.Connection do
     do: paren_expr(expr, sources, query)
 
   defp op_to_binary({:is_nil, _, [_]} = expr, sources, query),
+    do: paren_expr(expr, sources, query)
+
+  # Snowflake binds NOT looser than IS NULL and IN, so `NOT (x) IS NULL` means
+  # `NOT (x IS NULL)`. Parenthesize these when they are an operand.
+  defp op_to_binary({:not, _, [_]} = expr, sources, query),
+    do: paren_expr(expr, sources, query)
+
+  defp op_to_binary({:in, _, [_, _]} = expr, sources, query),
     do: paren_expr(expr, sources, query)
 
   defp op_to_binary(expr, sources, query),
